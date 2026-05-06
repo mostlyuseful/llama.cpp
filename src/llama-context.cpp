@@ -4180,7 +4180,7 @@ void llama_context::perf_reset() {
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 }
 
-llama_memory_breakdown llama_context::memory_breakdown() const {
+llama_memory_breakdown_map llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
@@ -5438,7 +5438,7 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 // ext
 //
 
-llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
+llama_memory_breakdown_map llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
 }
 
