@@ -113,30 +113,30 @@ patch_files = [
 ]
 
 for url, filename in vendor.items():
-    print(f"downloading {url} to {filename}") # noqa: NP100
+    print(f"downloading {url} to {filename}") # noqa: T201
     urllib.request.urlretrieve(url, filename)
 
 for filename, replacements in patches.items():
-    print(f"patching {filename}") # noqa: NP100
+    print(f"patching {filename}") # noqa: T201
     with open(filename, "r", encoding="utf-8", newline="") as f:
         content = f.read()
     for old, new in replacements:
         if content.count(old) != 1:
-            print(f"Error: cannot apply patch on {filename}, upstream code has changed") # noqa: NP100
+            print(f"Error: cannot apply patch on {filename}, upstream code has changed") # noqa: T201
             sys.exit(1)
         content = content.replace(old, new)
     with open(filename, "w", encoding="utf-8", newline="") as f:
         f.write(content)
 
 for patch_file in patch_files:
-    print(f"applying {patch_file}") # noqa: NP100
+    print(f"applying {patch_file}") # noqa: T201
     try:
         subprocess.check_call(["git", "apply", patch_file])
     except subprocess.CalledProcessError:
-        print(f"Error: cannot apply {patch_file}, upstream code has changed") # noqa: NP100
+        print(f"Error: cannot apply {patch_file}, upstream code has changed") # noqa: T201
         sys.exit(1)
 
-print("Splitting httplib.h...") # noqa: NP100
+print("Splitting httplib.h...") # noqa: T201
 try:
     subprocess.check_call([
         sys.executable, "split.py",
@@ -144,7 +144,7 @@ try:
         "--out", "vendor/cpp-httplib"
     ])
 except Exception as e:
-    print(f"Error: {e}") # noqa: NP100
+    print(f"Error: {e}") # noqa: T201
     sys.exit(1)
 finally:
     os.remove("split.py")

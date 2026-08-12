@@ -372,7 +372,7 @@ FMT = {"markdown": False, "tty": False}
 
 
 def say(text=""):
-    print(text)  # noqa: NP100
+    print(text)  # noqa: T201
 
 
 def best(text):

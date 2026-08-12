@@ -140,7 +140,7 @@ def check_vgpr(functions, filepath, rows=None):
             message = f"{location}: {format_name(name)} - Total VGPRs: {total_vgprs} ({vgprs} + {spill}){suffix}"
             blocking = RULES['vgpr_limit'] == 'blocking'
             color = '91' if blocking else '93'
-            print(message if ignored else f'\033[{color}m{message}\033[0m')  # noqa: NP100
+            print(message if ignored else f'\033[{color}m{message}\033[0m')  # noqa: T201
             if not ignored:
                 found_issues |= blocking
                 if rows is not None:
@@ -208,19 +208,19 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
         detail = f', VGPRs: {base_vgprs} -> {pr_vgprs}' if increasing else ''
         issues.append(('occupancy', name, base_val, pr_val, RULES[rule], detail))
 
-    print(f'Kernels compared: {len(common)} (baseline {len(base_names)}, PR {len(pr_names)})')  # noqa: NP100
-    print(f'Added kernels: {len(added)}, removed kernels: {len(removed)}')  # noqa: NP100
+    print(f'Kernels compared: {len(common)} (baseline {len(base_names)}, PR {len(pr_names)})')  # noqa: T201
+    print(f'Added kernels: {len(added)}, removed kernels: {len(removed)}')  # noqa: T201
     for severity, color, label in (('blocking', '91', 'REGRESSION'), ('warning', '93', 'WARNING')):
         for metric, name, base_val, pr_val, level, detail in sorted(issues):
             if level == severity:
-                print(f"\033[{color}m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val}{detail} ({label})\033[0m")  # noqa: NP100
+                print(f"\033[{color}m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val}{detail} ({label})\033[0m")  # noqa: T201
     for metric in METRICS:
         for name, base_val, pr_val in sorted(changes[metric][1]):
-            print(f"\033[92m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val} (improved)\033[0m")  # noqa: NP100
+            print(f"\033[92m{locations[name]}: {name} - {METRIC_NAMES[metric]}: {base_val} -> {pr_val} (improved)\033[0m")  # noqa: T201
     for name in sorted(added):
-        print(f'note: new kernel in PR: {name}')  # noqa: NP100
+        print(f'note: new kernel in PR: {name}')  # noqa: T201
     for name in sorted(removed):
-        print(f'note: kernel only in baseline: {name}')  # noqa: NP100
+        print(f'note: kernel only in baseline: {name}')  # noqa: T201
 
     # Check the absolute VGPR limit as well, even for kernels excluded from comparisons.
     vgpr_rows = []
@@ -242,16 +242,16 @@ def check_comparison(base, pr, baseline_log, pr_log, tolerance=0, ignored=None, 
                 if base[name][metric]:
                     rows.append((metric, name, locations[name], worst(base[name][metric], metric), '', 'removed'))
         dump_tsv(dump, baseline_log, pr_log, len(base_names), len(pr_names), len(common), rows)
-        print(f'Deltas written to {dump}')  # noqa: NP100
+        print(f'Deltas written to {dump}')  # noqa: T201
 
     blocking = sum(severity == 'blocking' for _, _, _, _, severity, _ in issues)
     warnings = sum(severity == 'warning' for _, _, _, _, severity, _ in issues)
     blocking += sum(row[5] == 'regression' for row in vgpr_rows)
     warnings += sum(row[5] == 'warning' for row in vgpr_rows)
     if blocking or warnings:
-        print(f'{blocking} blocking regression(s), {warnings} warning(s)')  # noqa: NP100
+        print(f'{blocking} blocking regression(s), {warnings} warning(s)')  # noqa: T201
     else:
-        print('No regressions found')  # noqa: NP100
+        print('No regressions found')  # noqa: T201
     return int(bool(blocking or vgpr_failed))
 
 
@@ -271,7 +271,7 @@ def read_deltas(filepath):
                 if len(cols) == 6 and cols[0] in REPORT_METRICS:
                     rows.append(cols)
     except FileNotFoundError:
-        print(f"Error: File {filepath} not found", file=sys.stderr)  # noqa: NP100
+        print(f"Error: File {filepath} not found", file=sys.stderr)  # noqa: T201
         sys.exit(1)
     return meta, rows
 
@@ -354,10 +354,10 @@ def main():
             return check_comparison(parse_remarks(args.baseline_log), parse_remarks(args.pr_log), args.baseline_log, args.pr_log, args.tolerance, ignored, args.dump)
         meta, rows = read_deltas(args.deltas_tsv)
         write_report(args.output, meta, rows)
-        print(f'Report written to {args.output}')  # noqa: NP100
+        print(f'Report written to {args.output}')  # noqa: T201
         return 0
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(f'Error: {exc}', file=sys.stderr)  # noqa: NP100
+        print(f'Error: {exc}', file=sys.stderr)  # noqa: T201
         return 1
 
 
