@@ -21,6 +21,16 @@ Pass the canonical projector option together with its text model:
 
 The `mmproj` column is the projector weight and worst-case compute estimate reported by MTMD for each backend device. CPU-backed projector memory is included in the Host row. The Host `self` value and the final GPU and Host projected totals include `mmproj`; GPU `total` and `free` remain physical capacity values. Use `--no-mmproj-offload` to estimate the configured CPU-backed projector placement.
 
+## Engram lookup table placement
+
+For models with an n-gram lookup table, `llama-memory` prints its tensor size and the placement selected by the loader. `Disk (on-demand reads)` means the loader will read rows as needed; the reported bytes are the size of the full tensor, not a measurement of resident RAM or I/O.
+
+- `--lazy-mode on` selects on-demand reads where supported. `auto` only considers tables larger than 4 GiB and can fall back to resident placement on backends without mmap support.
+- With `--lazy-mode off`, the lookup table is an input tensor and normally stays in host memory even with `--gpu-layers all`.
+- Use `--lazy-mode off --override-tensor '^per_layer_token_embd\.weight$=Vulkan0'` to target the table at a Vulkan device. Replace `Vulkan0` with the desired buffer type. When lazy reading is selected it takes precedence over tensor overrides.
+
+This is a dry-run placement diagnostic, not an inference test. The tool still uses its no-mmap model load path, and the existing memory projection still counts the table in the model buffer total even when the table is marked on-demand. Do not add the diagnostic bytes to the totals.
+
 ## How llama.cpp Computes Projected Memory
 
 ### The Three Memory Components
