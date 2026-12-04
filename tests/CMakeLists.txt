@@ -364,6 +364,18 @@ if (LLAMA_BUILD_TOOLS)
             -DMMPROJ=${CMAKE_BINARY_DIR}/missing-mmproj.gguf
             -P ${CMAKE_CURRENT_SOURCE_DIR}/test-llama-memory-invalid-mmproj.cmake)
     set_tests_properties(test-llama-memory-invalid-mmproj PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+    set(ENGRAM_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-engram-models")
+    file(MAKE_DIRECTORY "${ENGRAM_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-engram-models LABEL behavior
+        ARGS -a "^(llama|qwen4exp)$" -s 1 -o "${ENGRAM_MODEL_DIR}")
+    set_tests_properties(test-generate-engram-models PROPERTIES FIXTURES_SETUP engram-models)
+    add_test(NAME test-llama-memory-engram
+        COMMAND ${CMAKE_COMMAND}
+            -DLLAMA_MEMORY=$<TARGET_FILE:llama-memory>
+            -DMODEL_DIR=${ENGRAM_MODEL_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/test-llama-memory-engram.cmake)
+    set_tests_properties(test-llama-memory-engram PROPERTIES FIXTURES_REQUIRED engram-models LABELS behavior)
 endif()
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)

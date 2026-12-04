@@ -207,6 +207,14 @@ int main(int argc, char ** argv) {
         }
     }
 
+    const auto table = llama_model_ngram_table(model);
+    if (table.bytes != 0) {
+        const char * placement = table.lazy ? "Disk (on-demand reads)" :
+            ggml_backend_buft_is_host(table.buft) ? "Host" : "Device";
+        printf("\nEngram lookup table: %.2f MiB (%zu bytes), placement=%s, buffer=%s\n",
+                table.bytes / (1024.0 * 1024.0), table.bytes, placement, ggml_backend_buft_name(table.buft));
+    }
+
     uint64_t gpu_total  = 0;
     uint64_t host_total = 0;
     for (const auto & row : rows) {

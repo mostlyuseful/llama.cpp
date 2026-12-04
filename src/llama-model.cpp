@@ -1995,9 +1995,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // populate tensors_by_name
-    for (auto & [_, ctx_ptr] : ml.ctx_map) {
+    for (auto & [key, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+            if (cur == per_layer_tok_embd) {
+                per_layer_tok_embd_lazy = key.lazy;
+            }
         }
     }
 
@@ -4166,6 +4169,14 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
         return nullptr;
     }
     return model->devices[i].dev;
+}
+
+llama_ngram_table_info llama_model_ngram_table(const llama_model * model) {
+    const auto * table = model->per_layer_tok_embd;
+    if (!table || !model->hparams.ple_ngram_size) {
+        return {};
+    }
+    return {ggml_nbytes(table), ggml_backend_buffer_get_type(table->buffer), model->per_layer_tok_embd_lazy};
 }
 
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {
