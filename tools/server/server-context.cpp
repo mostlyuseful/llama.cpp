@@ -286,6 +286,7 @@ struct server_slot {
     common_memory mem;
 
     // multimodal
+    ggml_backend_dev_t mmproj_lease_device = nullptr;
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
 
@@ -984,7 +985,9 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
-    res = mtmd_batch_encode(mbatch.get());
+    res = slot.mmproj_lease_device
+        ? mtmd_batch_encode_transient(mbatch.get(), slot.mmproj_lease_device, 0, slot.ctx_tgt)
+        : mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1336,6 +1339,18 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
+        ggml_backend_dev_t lease_device = nullptr;
+        if (params.mmproj_moe_borrow) {
+            lease_device = params.mmproj_device ? params.mmproj_device : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (!has_mmproj || !params.mmproj_use_gpu || !lease_device || params.fit_params || params.warmup ||
+                    !params.moe_cache_size || params.moe_cache_cpu_share != 0 ||
+                    params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED ||
+                    params.speculative.has_dft() || std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                        [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
+                SRV_ERR("%s", "--mmproj-moe-borrow requires GPU mmproj, MoE cache with CPU share 0, --fit off, --no-warmup, --flash-attn on and --spec-type none\n");
+                return false;
+            }
+        }
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
@@ -1366,7 +1381,7 @@ private:
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
+            mparams.use_gpu          = params_base.mmproj_use_gpu && !lease_device;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
@@ -1518,6 +1533,13 @@ private:
                 }
             }
 
+            if (lease_device) {
+                if (!llama_with_moe_cache_lease(ctx_tgt, lease_device, 0, [](ggml_backend_dev_t, size_t, void *) { return true; }, nullptr)) {
+                    SRV_ERR("%s", "mmproj borrowing requires a compatible single-device CUDA MoE cache\n");
+                    return false;
+                }
+                mparams.prepare_vision_lease = true;
+            }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
@@ -1705,6 +1727,7 @@ private:
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
+            slot.mmproj_lease_device    = lease_device;
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
@@ -4755,9 +4778,13 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
+                        if (slot.mmproj_lease_device) {
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        } else {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            });
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
@@ -4963,9 +4990,13 @@ private:
             if (!embd) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
-                queue_tasks.yield_to_queue([&]() {
+                if (slot.mmproj_lease_device) {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
+                } else {
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    });
+                }
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
 

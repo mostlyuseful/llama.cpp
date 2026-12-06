@@ -214,6 +214,12 @@ if (LLAMA_BUILD_TOOLS)
     target_link_libraries  (${TARGET} PRIVATE llama-common mtmd Threads::Threads)
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
+    if (LLAMA_BUILD_TESTS)
+        add_executable(test-mtmd-lease ../../tests/test-mtmd-lease.cpp)
+        target_link_libraries(test-mtmd-lease PRIVATE llama-common mtmd Threads::Threads)
+        target_compile_features(test-mtmd-lease PRIVATE cxx_std_17)
+    endif()
+
     # mtmd-debug tool
     add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)
     set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)

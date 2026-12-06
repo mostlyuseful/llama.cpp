@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-layout.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1217,7 +1218,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1402,8 +1403,18 @@ struct llama_moe_cache::impl {
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
             const int32_t max_slots = g.layers.size()*n_expert;
-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
-                g.n_slots++;
+            if (slots) {
+                if (slots->size() != groups.size()) {
+                    throw std::runtime_error("invalid MoE bank layout");
+                }
+                g.n_slots = (*slots)[&g - groups.data()];
+                if (g.n_slots < 0 || g.n_slots > max_slots || (g.n_slots && g.n_slots < n_expert_used)) {
+                    throw std::runtime_error("invalid MoE bank slot count");
+                }
+            } else {
+                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                    g.n_slots++;
+                }
             }
             if (g.n_slots < n_expert_used) {
                 if (!g.host) {
@@ -1513,6 +1524,12 @@ struct llama_moe_cache::impl {
         for (device & d : devices) {
             if (!d.ctx) {
                 continue;
+            }
+            if (no_alloc) {
+                d.buf_size = ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx.get(), d.buft);
+                if (d.buf_size == 0) {
+                    throw std::runtime_error("failed to measure MoE cache banks");
+                }
             }
             d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             if (!no_alloc) {
@@ -2993,8 +3010,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, slots)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3320,6 +3337,56 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
         res.n_fill = d.n_fill;
     }
     return res;
+}
+
+bool llama_moe_cache::plan_reclaim(ggml_backend_dev_t dev, size_t required, resize_plan & plan) const {
+    const auto & p = *pimpl;
+    for (size_t id = 0; id < p.devices.size(); ++id) {
+        const auto & d = p.devices[id];
+        if (!d.buf || ggml_backend_get_device(d.backend) != dev) {
+            continue;
+        }
+        const size_t allocated = ggml_backend_buffer_get_size(d.buf.get());
+        if (!allocated) {
+            return false; // no_alloc or inactive device
+        }
+        llama_moe_cache_layout layout;
+        layout.slots.resize(p.groups.size());
+        std::unordered_map<const ggml_tensor *, std::pair<int, int>> axes;
+        for (size_t ig = 0; ig < p.groups.size(); ++ig) {
+            const auto & g = p.groups[ig];
+            layout.slots[ig] = g.n_slots;
+            if (g.id != (int32_t) id) {
+                // A reconstruction plan must not alter another device's groups.
+                return false;
+            }
+            for (auto * t : g.banks) {
+                axes[t] = { (int) ig, 2 };
+            }
+            for (const auto & scales : g.scale_banks) {
+                for (auto * t : scales) {
+                    if (t) {
+                        axes[t] = { (int) ig, 1 };
+                    }
+                }
+            }
+        }
+        for (auto * t = ggml_get_first_tensor(d.ctx.get()); t; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (!t->view_src) {
+                const auto it = axes.find(t);
+                const auto axis = it != axes.end() ? it->second : std::make_pair(-1, -1);
+                layout.banks.push_back({ *t, axis.first, axis.second });
+            }
+        }
+        size_t expected;
+        std::vector<int32_t> slots;
+        if (!layout.fit(d.buft, allocated, required, p.n_expert_used, slots, expected)) {
+            return false;
+        }
+        plan = { allocated, expected, std::move(slots) };
+        return true;
+    }
+    return false;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

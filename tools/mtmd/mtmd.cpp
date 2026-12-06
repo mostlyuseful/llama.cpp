@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* prepare_vision_lease */ false,
     };
     return params;
 }
@@ -953,6 +954,7 @@ struct mtmd_context {
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.prepare_vision_lease        = ctx_params.prepare_vision_lease;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -4967,7 +4969,87 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     return 3; // "cannot batch" error code
 }
 
-static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
+// Only the detached descriptors are rebound. The host model remains available to preprocessing threads.
+static int32_t mtmd_encode_transient(mtmd_context * host, const mtmd_image_tokens & image,
+        ggml_backend_dev_t dev, size_t budget, std::vector<float> & out, size_t * estimate = nullptr) {
+    auto & model = *host->models.lease_v;
+    auto buft = ggml_backend_dev_buffer_type(dev);
+    const size_t weights = ggml_backend_alloc_ctx_tensors_from_buft_size(model.ctx_data.get(), buft);
+    // Keep room for CUDA library workspaces and backend allocations outside the graph allocator.
+    constexpr size_t margin = size_t(512) << 20;
+    if (!weights || budget <= margin || weights >= budget - margin || image.is_placeholder()) {
+        return 1;
+    }
+    const size_t graph_limit = budget - margin - weights;
+    struct release_weights {
+        mtmd_model & m;
+        ~release_weights() {
+            for (auto * t = ggml_get_first_tensor(m.ctx_data.get()); t; t = ggml_get_next_tensor(m.ctx_data.get(), t)) {
+                t->buffer = nullptr;
+                t->data = nullptr;
+                t->extra = nullptr;
+            }
+            m.buf.reset();
+        }
+    } release{model};
+    if (estimate) {
+        model.buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+        for (auto * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+            t->buffer = model.buf.get();
+        }
+    } else {
+        model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+    }
+    if (!model.buf || (!estimate && ggml_backend_buffer_get_size(model.buf.get()) != weights)) {
+        return 1;
+    }
+    ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    mtmd_backends backends(dev, host->n_threads, model.max_nodes, nullptr, nullptr);
+    mtmd_subcontext sctx(model, backends, {host->ctx_v->flash_attn_type, false});
+    struct drain {
+        ggml_backend_sched_t sched;
+        ~drain() { ggml_backend_sched_synchronize(sched); }
+    } drain_work{backends.sched.get()};
+    mtmd_subctx_encode_params params;
+    params.imgs = &image.batch_f32;
+    params.n_threads = host->n_threads;
+    params.out_embd = &out;
+    auto graph = mtmd_get_graph_builder(&sctx, image.batch_f32, &params)->build();
+    std::vector<size_t> sizes(backends.ptrs.size());
+    ggml_backend_sched_reserve_size(backends.sched.get(), graph, sizes.data());
+    ggml_backend_sched_reset(backends.sched.get());
+    if (sizes.front() == 0 || sizes.front() > graph_limit) {
+        LOG_ERR("%s: graph requires %zu bytes, budget %zu\n", __func__, sizes.front(), graph_limit);
+        return 1;
+    }
+    if (estimate) {
+        *estimate = weights + sizes.front() + margin;
+        return 0;
+    }
+    const auto t_upload = ggml_time_us();
+    for (auto * dst = ggml_get_first_tensor(model.ctx_data.get()); dst; dst = ggml_get_next_tensor(model.ctx_data.get(), dst)) {
+        auto * src = ggml_get_tensor(host->models.v->ctx_data.get(), dst->name);
+        if (!src || !src->data || src->type != dst->type || !ggml_are_same_shape(src, dst)) {
+            return 1;
+        }
+        ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(dst));
+    }
+    // This graph is sized for the actual batch, not the warmup image.
+    sctx.is_allocated = true;
+    const auto n_embd = host->n_embd_out();
+    if (n_embd <= 0 || image.n_tokens() > out.max_size()/(size_t)n_embd) {
+        return 1;
+    }
+    out.resize((size_t)n_embd*image.n_tokens());
+    const auto t_encode = ggml_time_us();
+    const bool ok = sctx.encode(&params);
+    const size_t actual = ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.backend);
+    LOG_INF("%s: weights=%zu graph_estimate=%zu graph_allocated=%zu lease_budget=%zu upload=%.2f ms encode=%.2f ms\n",
+            __func__, weights, sizes.front(), actual, budget, (t_encode - t_upload)/1000.0, (ggml_time_us() - t_encode)/1000.0);
+    return ok && actual <= graph_limit ? 0 : 1;
+}
+
+static int32_t mtmd_batch_encode_impl(mtmd_batch * batch, ggml_backend_dev_t dev = nullptr, size_t budget = 0, llama_context * lctx = nullptr) {
     if (batch->entries.empty()) {
         LOG_ERR("%s: batch is empty\n", __func__);
         return 1;
@@ -5016,11 +5098,64 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    if (dev) {
+        if (!batch_chunk->tokens_image) {
+            return 1;
+        }
+        std::vector<float> out;
+        const auto & image = *batch_chunk->tokens_image;
+        int ret;
+        if (lctx) {
+            size_t peak = 0;
+            if (mtmd_encode_transient(batch->ctx, image, dev, SIZE_MAX, out, &peak) != 0) {
+                return 1;
+            }
+            size_t avail, total;
+            ggml_backend_dev_memory(dev, &avail, &total);
+            constexpr size_t reserve = size_t(512) << 20;
+            const size_t headroom = avail > reserve ? std::min(peak, avail - reserve) : 0;
+            const size_t required = peak - headroom;
+            struct request {
+                mtmd_context * host;
+                const mtmd_image_tokens & image;
+                std::vector<float> & out;
+                size_t headroom;
+            } req{batch->ctx, image, out, headroom};
+            LOG_INF("%s: peak=%zu usable_headroom=%zu required=%zu\n", __func__, peak, headroom, required);
+            auto encode = [](ggml_backend_dev_t dev, size_t reclaimed, void * data) {
+                auto & r = *static_cast<request *>(data);
+                return reclaimed <= SIZE_MAX - r.headroom &&
+                    mtmd_encode_transient(r.host, r.image, dev, reclaimed + r.headroom, r.out) == 0;
+            };
+            ret = llama_with_moe_cache_lease(lctx, dev, required, encode, &req) ? 0 : 1;
+        } else {
+            ret = mtmd_encode_transient(batch->ctx, image, dev, budget, out);
+        }
+        if (!ret) {
+            batch->output_embd = std::move(out);
+        }
+        return ret;
+    }
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
         batch->output);
     return res;
+}
+
+int32_t mtmd_batch_encode_transient(mtmd_batch * batch, ggml_backend_dev_t dev, size_t budget, llama_context * lctx) {
+    std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    batch->output_embd.clear();
+    if (!dev || !batch->ctx->models.lease_v || batch->ctx->ctx_v->flash_attn_type != MTMD_FLASH_ATTN_TYPE_ENABLED ||
+            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return 1;
+    }
+    try {
+        return mtmd_batch_encode_impl(batch, dev, budget, lctx);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return 1;
+    }
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {

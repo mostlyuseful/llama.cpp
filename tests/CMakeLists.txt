@@ -379,6 +379,8 @@ if (LLAMA_BUILD_TOOLS)
 endif()
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build(test-moe-cache-lease.cpp)
+llama_build_and_test(test-moe-cache-layout.cpp LABEL "main behavior" LINK ggml)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately

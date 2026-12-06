@@ -59,6 +59,12 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Single owning scheduler thread only; no concurrent calls on ctx. The callback
+// must drain and release its device allocations before returning (also on error).
+using llama_moe_lease_fn = bool (*)(ggml_backend_dev_t, size_t reclaimed, void *);
+LLAMA_API bool llama_with_moe_cache_lease(llama_context * ctx, ggml_backend_dev_t dev,
+        size_t required, llama_moe_lease_fn fn, void * user_data);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

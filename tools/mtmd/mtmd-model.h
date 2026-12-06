@@ -1726,6 +1726,7 @@ struct mtmd_model_params {
     // custom value provided by user, -1 if not set
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
+    bool prepare_vision_lease = false;
     bool no_alloc = false; // only create the tensors, do not read their data
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
@@ -1736,6 +1737,7 @@ struct mtmd_models {
     std::unique_ptr<mtmd_model> v;
     std::unique_ptr<mtmd_model> a;
     std::unique_ptr<mtmd_model> gen_a;
+    std::unique_ptr<mtmd_model> lease_v; // independent descriptors, no backing storage while idle
 };
 
 // the weights are allocated in buft, throws on error

@@ -1236,6 +1236,92 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+bool llama_context::with_moe_cache_lease(ggml_backend_dev_t dev, size_t required, llama_moe_lease_fn fn, void * user_data) {
+    if (!dev || !fn || !moe_cache || moe_lease_busy || moe_restore_failed || cparams.moe_cache_cpu_share != 0 ||
+            model.no_alloc() || model.n_devices() != 1 || getenv("LLAMA_MOE_CACHE_TRACE")) {
+        return false;
+    }
+    llama_moe_cache::resize_plan full, reduced;
+    if (!moe_cache->plan_reclaim(dev, 0, full) || !moe_cache->plan_reclaim(dev, required, reduced)) {
+        return false;
+    }
+    using clear_fn = void (*)(ggml_backend_t);
+    auto clear = reinterpret_cast<clear_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_clear_captures"));
+    if (!clear) {
+        return false;
+    }
+    const auto t_start = ggml_time_us();
+    synchronize();
+    const auto t_synced = ggml_time_us();
+    moe_lease_busy = true;
+    struct release_busy {
+        bool & busy;
+        ~release_busy() { busy = false; }
+    } guard{moe_lease_busy};
+    if (!required) {
+        try {
+            return fn(dev, 0, user_data);
+        } catch (...) {
+            LLAMA_LOG_ERROR("%s: cache lease callback failed\n", __func__);
+            return false;
+        }
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_reserve->reset();
+    for (auto * backend : backend_ptrs) {
+        if (ggml_backend_get_device(backend) == dev) {
+            clear(backend);
+        }
+    }
+
+    // No graph can observe these banks until the full cache has been rebuilt.
+    auto reconstruct = [&](const llama_moe_cache::resize_plan & plan) {
+        moe_cache.reset();
+        auto replacement = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft,
+                cparams.moe_cache_size, 0, &plan.slots);
+        llama_moe_cache::resize_plan actual;
+        if (!replacement->plan_reclaim(dev, 0, actual) || actual.allocated != plan.expected || actual.slots != plan.slots) {
+            throw std::runtime_error("rebuilt MoE cache does not match its planned physical layout");
+        }
+        moe_cache = std::move(replacement);
+    };
+    bool ok = false;
+    try {
+        reconstruct(reduced);
+        LLAMA_LOG_INFO("%s: bank capacity %zu -> %zu bytes (requested %zu), sync %.2f ms, reconstruct %.2f ms\n",
+                __func__, full.allocated, reduced.expected, required, (t_synced - t_start)/1000.0, (ggml_time_us() - t_synced)/1000.0);
+        ok = fn(dev, full.allocated - reduced.expected, user_data);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: cache lease failed: %s\n", __func__, e.what());
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: cache lease failed\n", __func__);
+    }
+    try {
+        const auto t_restore = ggml_time_us();
+        reconstruct(full);
+        LLAMA_LOG_INFO("%s: restored %zu bytes of bank capacity in %.2f ms\n", __func__,
+                full.allocated, (ggml_time_us() - t_restore)/1000.0);
+    } catch (...) {
+        moe_restore_failed = true;
+        LLAMA_LOG_ERROR("%s: cache restoration failed; context cannot run inference\n", __func__);
+        return false;
+    }
+    return ok;
+}
+
+bool llama_with_moe_cache_lease(llama_context * ctx, ggml_backend_dev_t dev, size_t required,
+        llama_moe_lease_fn fn, void * user_data) {
+    return ctx->with_moe_cache_lease(dev, required, fn, user_data);
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -2242,6 +2328,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (moe_lease_busy || moe_restore_failed) {
+        return -1;
+    }
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2510,6 +2599,9 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (moe_lease_busy || moe_restore_failed) {
+        return -1;
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

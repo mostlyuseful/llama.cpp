@@ -1584,7 +1584,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool descriptors_only = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4723,6 +4723,10 @@ struct mtmd_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
+        if (descriptors_only) {
+            return;
+        }
+
         // load data
         {
             std::vector<uint8_t> read_buf;
@@ -4740,6 +4744,9 @@ struct mtmd_model_loader {
 
             // alloc memory and offload data
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (!model.buf) {
+                throw std::runtime_error("failed to allocate mmproj weights");
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
@@ -4941,12 +4948,15 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         params.progress_callback,
         params.progress_callback_user_data);
 
-    auto load = [&](mtmd_modality modality) {
+    auto load = [&](mtmd_modality modality, bool descriptors_only = false) {
         auto model = std::make_unique<mtmd_model>();
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        if (descriptors_only && model->proj_type != PROJECTOR_TYPE_QWEN3VL) {
+            throw std::runtime_error("vision leasing currently requires a Qwen3-VL merger");
+        }
+        loader.load_tensors(*model, buft, params.no_alloc, descriptors_only);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
@@ -4955,6 +4965,12 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     };
 
     mtmd_models res;
+    if (params.prepare_vision_lease) {
+        if (!loader.has_vision || loader.has_audio || loader.has_gen_audio || !ggml_backend_buft_is_host(buft)) {
+            throw std::runtime_error("vision leasing requires a host-resident vision-only projector");
+        }
+        res.lease_v = load(MTMD_MODALITY_VISION, true);
+    }
     if (loader.has_vision) {
         res.v = load(MTMD_MODALITY_VISION);
     }

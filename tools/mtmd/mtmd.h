@@ -134,6 +134,7 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+    bool prepare_vision_lease; // keep separate descriptors for transient image encoding from host weights
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -641,6 +642,8 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 // Get memory usage of the current model in bytes, per backend device
 // Note: this is an unstable API, used internally by fit_params; it WILL be removed or changed without deprecation
 #ifdef __cplusplus
+// Internal experiment: use an existing lease budget, or size and acquire a lease from lctx.
+MTMD_API int32_t mtmd_batch_encode_transient(mtmd_batch * batch, ggml_backend_dev_t dev, size_t budget, llama_context * lctx = nullptr);
 struct mtmd_memory_usage {
     std::map<ggml_backend_dev_t, size_t> backend_mem_usage;
     // for models that use non-causal attention, max_tokens must not exceed n_ubatch of llama_context
