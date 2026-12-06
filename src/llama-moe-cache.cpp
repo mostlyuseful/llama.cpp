@@ -1069,6 +1069,12 @@ struct llama_moe_cache::impl {
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
         } dev;
+        // Only used for a resizable projector cache. Other groups keep their buffers, views and LRU.
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        std::vector<std::pair<ggml_tensor *, int>> slot_axes;
+        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales;
+        size_t n_tensors = 0;
     };
 
     struct layer {
@@ -1104,6 +1110,7 @@ struct llama_moe_cache::impl {
     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
     static constexpr int64_t max_in_graph = 8;
 
+    bool grouped;
     int32_t n_expert_used;
 
     stats stats_small; // up to 8 tokens per ubatch
@@ -1218,7 +1225,8 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots, bool group_buffers) :
+            grouped(group_buffers && !no_alloc && model.n_devices() == 1 && cpu_share == 0),
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1394,7 +1402,8 @@ struct llama_moe_cache::impl {
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        // Resizable groups keep the slot maps and LRU on the host across leases.
+        bool in_graph = !grouped && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1429,7 +1438,8 @@ struct llama_moe_cache::impl {
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
+            g.n_tensors = (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
+            n_tensors[g.id] += g.n_tensors;
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
@@ -1437,7 +1447,7 @@ struct llama_moe_cache::impl {
         }
 
         for (size_t id = 0; id < devices.size(); ++id) {
-            if (n_tensors[id] > 0) {
+            if (!grouped && n_tensors[id] > 0) {
                 devices[id].ctx = init_ctx(n_tensors[id]);
             }
         }
@@ -1454,17 +1464,27 @@ struct llama_moe_cache::impl {
             if (g.n_slots == 0) {
                 continue;
             }
-            ggml_context * ctx = devices[g.id].ctx.get();
+            if (grouped) {
+                g.ctx = init_ctx(g.n_tensors);
+            }
+            ggml_context * ctx = grouped ? g.ctx.get() : devices[g.id].ctx.get();
+            auto slot_axis = [&](ggml_tensor * t, int axis) {
+                if (grouped) {
+                    g.slot_axes.emplace_back(t, axis);
+                }
+            };
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
                 ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
+                slot_axis(bank, 2);
                 llama_moe_cache_scales scale_banks = {};
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (g.scale_rows[ip][k] > 0) {
                         scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
+                        slot_axis(scale_banks[k], 1);
                         ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
                     }
                 }
@@ -1479,6 +1499,7 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                    slot_axis(cached, 2);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -1489,6 +1510,9 @@ struct llama_moe_cache::impl {
                                 bound[k] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
                                 ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                                 scalar_scales.emplace_back(bound[k], scale);
+                                if (grouped) {
+                                    g.scalar_scales.emplace_back(bound[k], scale);
+                                }
                             }
                             continue;
                         }
@@ -1499,6 +1523,7 @@ struct llama_moe_cache::impl {
                         const int64_t rows = g.scale_rows[ip][k];
                         bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
                             ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        slot_axis(bound[k], rows == 1 ? 0 : 1);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     set_binding(l.experts[ip], { g.id, il, (int32_t) ip, cached, bound });
@@ -1535,6 +1560,21 @@ struct llama_moe_cache::impl {
             if (!no_alloc) {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+            }
+        }
+        if (grouped) {
+            for (device & d : devices) {
+                d.buf_size = 0;
+            }
+            for (group & g : groups) {
+                if (!g.ctx) {
+                    continue;
+                }
+                device & d = devices[g.id];
+                g.buf = llama_memory_bufs::alloc_buf(g.ctx.get(), d.buft, false, "MoE cache group");
+                ggml_backend_buffer_clear(g.buf.get(), 0);
+                ggml_backend_buffer_set_usage(g.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                d.buf_size += ggml_backend_buffer_get_size(g.buf.get());
             }
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
@@ -2609,6 +2649,9 @@ struct llama_moe_cache::impl {
     // with a limit, all chunks are reallocated when one grows, and some backends give all buffers the same address, so borrow_prepare would not see that the banks are lost
     std::vector<ggml_backend_t> borrow_backends() const {
         std::vector<ggml_backend_t> res;
+        if (grouped) {
+            return res; // splitting groups would invalidate the projector lease layout
+        }
         for (size_t id = 0; id < devices.size(); ++id) {
             if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.host && g.n_slots > 0; })) {
                 continue;
@@ -3010,8 +3053,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, slots)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots, bool group_buffers) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, slots, group_buffers)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3339,10 +3382,146 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
     return res;
 }
 
+bool llama_moe_cache::group_buffers() const {
+    return pimpl->grouped;
+}
+
+void llama_moe_cache::resize_groups(const resize_plan & plan) {
+    auto & p = *pimpl;
+    GGML_ASSERT(p.grouped && p.devices.size() == 1 && p.groups.size() == plan.slots.size());
+    auto & d = p.devices.front();
+    size_t kept = 0, evicted = 0;
+    ggml_reset(p.ctx_views.get());
+    for (size_t i = 0; i < p.groups.size(); ++i) {
+        auto & g = p.groups[i];
+        const int32_t n = plan.slots[i];
+        if (!g.ctx || (g.buf && g.n_slots == n)) {
+            kept += g.lru.n_filled;
+            continue;
+        }
+        GGML_ASSERT(n >= p.n_expert_used);
+        evicted += g.lru.n_filled;
+        // Allocate host metadata before changing any live mapping.
+        moe_cache_lru empty;
+        empty.init(p.layers.size(), g.ref[0]->ne[2], n);
+        for (auto il : g.layers) {
+            auto * map = static_cast<int32_t *>(p.layers[il].slot_map->data);
+            std::fill_n(map, empty.n_expert, empty.empty);
+            empty.slot_map[il] = map;
+        }
+        g.lru = std::move(empty);
+        for (auto * t = ggml_get_first_tensor(g.ctx.get()); t; t = ggml_get_next_tensor(g.ctx.get(), t)) {
+            t->data = nullptr;
+            t->buffer = nullptr;
+            t->extra = nullptr;
+        }
+        if (g.buf) {
+            d.buf_size -= ggml_backend_buffer_get_size(g.buf.get());
+            g.buf.reset();
+        }
+        for (auto [t, axis] : g.slot_axes) {
+            t->ne[axis] += n - g.n_slots;
+            for (int j = axis + 1; j < GGML_MAX_DIMS; ++j) {
+                t->nb[j] = t->nb[j-1]*t->ne[j-1];
+            }
+        }
+        g.n_slots = n;
+        g.buf = llama_memory_bufs::alloc_buf(g.ctx.get(), d.buft, false, "MoE cache group");
+        d.buf_size += ggml_backend_buffer_get_size(g.buf.get());
+        ggml_backend_buffer_clear(g.buf.get(), 0);
+        ggml_backend_buffer_set_usage(g.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto & scales : g.scale_banks) {
+            if (auto * bank = scales[LLAMA_MOE_CACHE_SCALE_INPUT]) {
+                std::vector<float> ones(ggml_nelements(bank), 1.0f);
+                ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
+            }
+        }
+        for (auto [dst, src] : g.scalar_scales) {
+            float v;
+            ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+            ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+        }
+    }
+    if (d.buf_size != plan.expected) {
+        throw std::runtime_error("physical group allocation does not match MoE lease plan");
+    }
+    LLAMA_LOG_INFO("%s: kept %zu resident experts, evicted %zu\n", __func__, kept, evicted);
+}
+
 bool llama_moe_cache::plan_reclaim(ggml_backend_dev_t dev, size_t required, resize_plan & plan) const {
     const auto & p = *pimpl;
     for (size_t id = 0; id < p.devices.size(); ++id) {
         const auto & d = p.devices[id];
+        if (p.grouped && ggml_backend_get_device(d.backend) == dev && p.devices.size() == 1) {
+            resize_plan result{d.buf_size, d.buf_size, {}};
+            for (const auto & g : p.groups) {
+                result.slots.push_back(g.n_slots);
+            }
+            if (!d.buf_size || required > d.buf_size) {
+                return false;
+            }
+            std::vector<llama_moe_cache_layout> layouts(p.groups.size());
+            std::vector<size_t> available(p.groups.size());
+            std::vector<double> heat(p.groups.size());
+            for (size_t i = 0; required && i < p.groups.size(); ++i) {
+                const auto & g = p.groups[i];
+                if (!g.buf || g.n_slots <= p.n_expert_used) {
+                    continue;
+                }
+                auto & layout = layouts[i];
+                layout.slots = {g.n_slots};
+                for (auto [t, axis] : g.slot_axes) {
+                    if (!t->view_src) {
+                        layout.banks.push_back({*t, 0, axis});
+                    }
+                }
+                for (auto [t, src] : g.scalar_scales) {
+                    layout.banks.push_back({*t, -1, -1});
+                }
+                const size_t full = ggml_backend_buffer_get_size(g.buf.get());
+                if (layout.measure(d.buft, layout.slots) != full) {
+                    return false;
+                }
+                available[i] = full - layout.measure(d.buft, {p.n_expert_used});
+                // Rank by the group's recently used expert weight, not its capacity.
+                for (auto key : g.lru.key_of) {
+                    if (key >= 0) {
+                        const auto age = g.lru.clock[g.lru.key_layer(key)] - g.lru.last_use[key];
+                        heat[i] += g.lru.crf[key]*moe_cache_lru::decay(age);
+                    }
+                }
+            }
+            size_t remaining = required;
+            while (remaining) {
+                size_t best = p.groups.size();
+                double score = 0;
+                for (size_t i = 0; i < available.size(); ++i) {
+                    if (!available[i]) {
+                        continue;
+                    }
+                    const double cost = (heat[i] + 1.0)/std::min(available[i], remaining);
+                    if (best == p.groups.size() || cost < score) {
+                        best = i;
+                        score = cost;
+                    }
+                }
+                if (best == p.groups.size()) {
+                    return false;
+                }
+                const size_t full = ggml_backend_buffer_get_size(p.groups[best].buf.get());
+                size_t expected;
+                std::vector<int32_t> slots;
+                if (!layouts[best].fit(d.buft, full, std::min(remaining, available[best]), p.n_expert_used, slots, expected)) {
+                    return false;
+                }
+                available[best] = 0;
+                result.slots[best] = slots[0];
+                result.expected -= full - expected;
+                remaining -= std::min(remaining, full - expected);
+            }
+            plan = std::move(result);
+            return true;
+        }
         if (!d.buf || ggml_backend_get_device(d.backend) != dev) {
             continue;
         }
@@ -3392,7 +3571,9 @@ bool llama_moe_cache::plan_reclaim(ggml_backend_dev_t dev, size_t required, resi
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
-        if (d.buf) {
+        if (pimpl->grouped) {
+            res[d.buft] += d.buf_size;
+        } else if (d.buf) {
             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
         }
     }

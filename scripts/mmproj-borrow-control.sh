@@ -38,7 +38,12 @@ case "${MODE:-control}" in
     image-lease) binary=build/bin/test-mtmd-lease ;;
     *) exit 2 ;;
 esac
-"$binary" --host 127.0.0.1 --port "$PORT" --alias qwen4-35b-a3b-ista-iq3-xxs \
+diagnostic=()
+if [[ ${MIXED_LOAD:-0} == 1 && ${MIXED_NO_PROMPT_CACHE:-0} == 1 ]]; then
+    diagnostic=(--cache-ram 0)
+    printf '%s\n' 'RSS attribution control: --cache-ram 0' >"$out/diagnostic.txt"
+fi
+"$binary" "${diagnostic[@]}" --host 127.0.0.1 --port "$PORT" --alias qwen4-35b-a3b-ista-iq3-xxs \
     --model "$snap/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
     --ple "$snap/ngram/Qwen4-35B-A3B-ngram-BF16.gguf" "${projector[@]}" \
     "${placement[@]}" --jinja --ctx-size 524288 --parallel "$N_PARALLEL" --flash-attn on \
@@ -77,7 +82,12 @@ done
 if [[ ${MODE:-control} == cancel ]]; then
     bash scripts/mmproj-borrow-cancel.sh "$out" "$url" "$N_PARALLEL"
 fi
-if [[ ${MODE:-control} == borrow && $N_PARALLEL == 2 ]]; then
+if [[ ${TEXT_HEAVY:-0} == 1 ]]; then
+    node scripts/mmproj-text-heavy.mjs "$url" "$out" "$N_PARALLEL"
+elif [[ ${MIXED_LOAD:-0} == 1 ]]; then
+    magick -limit thread 1 tools/mtmd/test-1.jpeg -resize 2560x1952! -quality 90 "$out/high.jpg"
+    node scripts/mmproj-mixed-load.mjs "$url" "$out" "$pid" "$N_PARALLEL" "${MODE:-control}"
+elif [[ ${MODE:-control} == borrow && $N_PARALLEL == 2 ]]; then
     post() {
         curl -sS --max-time 180 -H 'Content-Type: application/json' --data-binary "@$out/$1-request.json" "$url/v1/chat/completions" >"$out/$1.json"
         jq -e '.choices[0].finish_reason != null and .usage.completion_tokens > 0' "$out/$1.json" >/dev/null

@@ -5065,7 +5065,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch, ggml_backend_dev_t dev
         }
     }
 
-    if (batch->entries.size() == 1) {
+    if (!dev && batch->entries.size() == 1) {
         return mtmd_encode_chunk_impl(batch->ctx, batch->entries.front(), batch->output);
     }
 
@@ -5136,7 +5136,8 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch, ggml_backend_dev_t dev
             ret = mtmd_encode_transient(batch->ctx, image, dev, budget, out);
         }
         if (!ret) {
-            batch->output_embd = std::move(out);
+            batch->output.n_elements = out.size();
+            batch->output.host = std::move(out);
         }
         return ret;
     }
@@ -5149,7 +5150,9 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch, ggml_backend_dev_t dev
 
 int32_t mtmd_batch_encode_transient(mtmd_batch * batch, ggml_backend_dev_t dev, size_t budget, llama_context * lctx) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
-    batch->output_embd.clear();
+    batch->output.release_buffer();
+    batch->output.host.clear();
+    batch->output.n_elements = 0;
     if (!dev || !batch->ctx->models.lease_v || batch->ctx->ctx_v->flash_attn_type != MTMD_FLASH_ATTN_TYPE_ENABLED ||
             ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return 1;

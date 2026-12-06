@@ -2297,6 +2297,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
 
     cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_group_buffers = params.mmproj_moe_borrow;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();

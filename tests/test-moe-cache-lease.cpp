@@ -15,6 +15,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 2;
     }
+    params.mmproj_moe_borrow = true;
     llama_backend_init();
     auto init = common_init_from_params(params);
     auto * ctx = init->context();
@@ -45,7 +46,7 @@ int main(int argc, char ** argv) {
                     return p.success;
                 };
                 if (run == 3) {
-                    moe_lease_fail_alloc fail(dev, size_t(3) << 30);
+                    moe_lease_fail_alloc fail(dev, 1);
                     GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, cb, &data));
                     GGML_ASSERT(fail.failed && !called);
                 } else {
@@ -69,16 +70,19 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "run=%d next=%d max_logit_diff=%g\n", run, next, max_diff);
         GGML_ASSERT(next == expected && max_diff < 1e-3f);
     }
-    // Fail the second bank allocation (restoration). Even after removing the
+    // Fail the first restored group allocation. Even after removing the
     // injected failure, a degraded context must refuse both decode and leases.
     bool called = false;
     auto mark = [](ggml_backend_dev_t, size_t, void * p) { *static_cast<bool *>(p) = true; return true; };
     {
-        moe_lease_fail_alloc fail(dev, size_t(3) << 30, 1);
-        GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, mark, &called));
-        GGML_ASSERT(fail.failed && called);
+        std::unique_ptr<moe_lease_fail_alloc> fault;
+        auto arm = [](ggml_backend_dev_t dev, size_t, void * data) {
+            static_cast<std::unique_ptr<moe_lease_fail_alloc> *>(data)->reset(new moe_lease_fail_alloc(dev, 1));
+            return true;
+        };
+        GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, arm, &fault));
+        GGML_ASSERT(fault && fault->failed);
     }
-    called = false;
     GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, 0, mark, &called) && !called);
     auto tok = tokens.back();
     GGML_ASSERT(llama_decode(ctx, llama_batch_get_one(&tok, 1)) < 0);

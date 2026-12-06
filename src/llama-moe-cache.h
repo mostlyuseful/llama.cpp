@@ -55,7 +55,7 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots = nullptr);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, const std::vector<int32_t> * slots = nullptr, bool group_buffers = false);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -108,6 +108,9 @@ public:
 
     // Plan against allocated device banks only. Success does not release or reserve any memory.
     bool plan_reclaim(ggml_backend_dev_t dev, size_t required, resize_plan & plan) const;
+
+    bool group_buffers() const;
+    void resize_groups(const resize_plan & plan);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

@@ -15,6 +15,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, p, LLAMA_EXAMPLE_SERVER)) {
         return 2;
     }
+    p.mmproj_moe_borrow = true;
     llama_backend_init();
     auto init = common_init_from_params(p);
     auto * ctx = init->context();

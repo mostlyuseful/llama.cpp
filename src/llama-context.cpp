@@ -670,7 +670,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, nullptr, params.moe_cache_group_buffers);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -1284,6 +1284,10 @@ bool llama_context::with_moe_cache_lease(ggml_backend_dev_t dev, size_t required
 
     // No graph can observe these banks until the full cache has been rebuilt.
     auto reconstruct = [&](const llama_moe_cache::resize_plan & plan) {
+        if (moe_cache && moe_cache->group_buffers()) {
+            moe_cache->resize_groups(plan);
+            return;
+        }
         moe_cache.reset();
         auto replacement = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft,
                 cparams.moe_cache_size, 0, &plan.slots);
@@ -5030,6 +5034,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.moe_cache_group_buffers     =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
