@@ -1,4 +1,5 @@
 // Model-backed probe; invoked explicitly with a CUDA MoE model, not in default ctest.
+#include "moe-lease-fail-alloc.h"
 #include "arg.h"
 #include "common.h"
 #include "ggml-cpp.h"
@@ -25,7 +26,7 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(dev);
     llama_token expected = LLAMA_TOKEN_NULL;
     std::vector<float> reference;
-    for (int run = 0; run < 3; ++run) {
+    for (int run = 0; run < 4; ++run) {
         llama_memory_clear(llama_get_memory(ctx), true);
         for (size_t i = 0; i < tokens.size(); ++i) {
             auto tok = tokens[i];
@@ -43,8 +44,14 @@ int main(int argc, char ** argv) {
                     std::fprintf(stderr, "allocated %zu reclaimed bytes\n", reclaimed);
                     return p.success;
                 };
-                bool result = llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, cb, &data);
-                GGML_ASSERT(called && result == data.success);
+                if (run == 3) {
+                    moe_lease_fail_alloc fail(dev, size_t(3) << 30);
+                    GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, cb, &data));
+                    GGML_ASSERT(fail.failed && !called);
+                } else {
+                    bool result = llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, cb, &data);
+                    GGML_ASSERT(called && result == data.success);
+                }
             }
         }
         const float * logits = llama_get_logits_ith(ctx, -1);
@@ -62,5 +69,19 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "run=%d next=%d max_logit_diff=%g\n", run, next, max_diff);
         GGML_ASSERT(next == expected && max_diff < 1e-3f);
     }
+    // Fail the second bank allocation (restoration). Even after removing the
+    // injected failure, a degraded context must refuse both decode and leases.
+    bool called = false;
+    auto mark = [](ggml_backend_dev_t, size_t, void * p) { *static_cast<bool *>(p) = true; return true; };
+    {
+        moe_lease_fail_alloc fail(dev, size_t(3) << 30, 1);
+        GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, size_t(2) << 30, mark, &called));
+        GGML_ASSERT(fail.failed && called);
+    }
+    called = false;
+    GGML_ASSERT(!llama_with_moe_cache_lease(ctx, dev, 0, mark, &called) && !called);
+    auto tok = tokens.back();
+    GGML_ASSERT(llama_decode(ctx, llama_batch_get_one(&tok, 1)) < 0);
+    std::fprintf(stderr, "degraded context rejected subsequent decode and lease\n");
     return 0;
 }

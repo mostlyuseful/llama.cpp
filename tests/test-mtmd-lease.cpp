@@ -1,4 +1,5 @@
 // Real-model GPU parity probe. See scripts/mmproj-borrow-control.sh, MODE=image-lease.
+#include "moe-lease-fail-alloc.h"
 #include "arg.h"
 #include "common.h"
 #include "../src/llama-ext.h"
@@ -76,18 +77,26 @@ int main(int argc, char ** argv) {
             t.reference.assign(rows, rows + t.n);
             return true;
         }
+        if (t.phase == 4 || t.phase == 5) {
+            // The first large allocation is the weight buffer, the second is the scheduler graph.
+            moe_lease_fail_alloc fail(dev, size_t(64) << 20, t.phase == 5 ? 1 : 0);
+            const int rc = mtmd_batch_encode_transient(t.batch, dev, reclaimed);
+            GGML_ASSERT(fail.failed && rc != 0);
+            return false;
+        }
         // On this fixture 1400 MiB fits the weights and backend margin but not the image graph.
         const size_t budget = t.phase == 2 ? size_t(1400) << 20 : reclaimed;
         return mtmd_batch_encode_transient(t.batch, dev, budget) == 0;
     };
-    for (; t.phase < 4; ++t.phase) {
+    for (; t.phase < 7; ++t.phase) {
         const bool ok = llama_with_moe_cache_lease(ctx, dev, size_t(3) << 30, cb, &t);
-        GGML_ASSERT(ok == (t.phase != 2));
+        const bool injected = t.phase == 2 || t.phase == 4 || t.phase == 5;
+        GGML_ASSERT(ok == !injected);
         if (t.phase == 0) {
             continue;
         }
         auto * rows = mtmd_batch_get_output_embd(batch.get(), image);
-        if (t.phase == 2) {
+        if (injected) {
             GGML_ASSERT(!rows);
             continue;
         }

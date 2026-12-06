@@ -30,7 +30,7 @@ placement=(--no-mmproj-offload)
 projector=(--mmproj "$snap/mmproj-Qwen4-35B-A3B-BF16.gguf")
 cache_mib=7800
 case "${MODE:-control}" in
-    borrow) binary=build/bin/llama-server; placement=(--mmproj-moe-borrow) ;;
+    borrow|cancel) binary=build/bin/llama-server; placement=(--mmproj-moe-borrow) ;;
     control) binary=build/bin/llama-server ;;
     resident) binary=build/bin/llama-server; placement=(); cache_mib=${RESIDENT_MIB:?} ;;
     text-only) binary=build/bin/llama-server; placement=(--no-mmproj); projector=() ;;
@@ -74,6 +74,9 @@ for kind in "${kinds[@]}"; do
     jq -e '.choices[0].finish_reason != null and .usage.completion_tokens > 0' "$out/$kind.json" >/dev/null
     nvidia-smi --query-gpu=memory.used,memory.free --format=csv >"$out/$kind-memory.csv"
 done
+if [[ ${MODE:-control} == cancel ]]; then
+    bash scripts/mmproj-borrow-cancel.sh "$out" "$url" "$N_PARALLEL"
+fi
 if [[ ${MODE:-control} == borrow && $N_PARALLEL == 2 ]]; then
     post() {
         curl -sS --max-time 180 -H 'Content-Type: application/json' --data-binary "@$out/$1-request.json" "$url/v1/chat/completions" >"$out/$1.json"

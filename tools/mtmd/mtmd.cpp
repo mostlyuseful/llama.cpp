@@ -5027,6 +5027,7 @@ static int32_t mtmd_encode_transient(mtmd_context * host, const mtmd_image_token
         return 0;
     }
     const auto t_upload = ggml_time_us();
+    LOG_INF("%s: lease_upload_begin_us=%lld\n", __func__, (long long) t_upload);
     for (auto * dst = ggml_get_first_tensor(model.ctx_data.get()); dst; dst = ggml_get_next_tensor(model.ctx_data.get(), dst)) {
         auto * src = ggml_get_tensor(host->models.v->ctx_data.get(), dst->name);
         if (!src || !src->data || src->type != dst->type || !ggml_are_same_shape(src, dst)) {
@@ -5034,6 +5035,7 @@ static int32_t mtmd_encode_transient(mtmd_context * host, const mtmd_image_token
         }
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(dst));
     }
+    const auto t_uploaded = ggml_time_us();
     // This graph is sized for the actual batch, not the warmup image.
     sctx.is_allocated = true;
     const auto n_embd = host->n_embd_out();
@@ -5042,10 +5044,12 @@ static int32_t mtmd_encode_transient(mtmd_context * host, const mtmd_image_token
     }
     out.resize((size_t)n_embd*image.n_tokens());
     const auto t_encode = ggml_time_us();
+    LOG_INF("%s: lease_encode_begin_us=%lld lease_upload_end_us=%lld\n", __func__, (long long) t_encode, (long long) t_uploaded);
     const bool ok = sctx.encode(&params);
+    const auto t_encoded = ggml_time_us();
     const size_t actual = ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.backend);
-    LOG_INF("%s: weights=%zu graph_estimate=%zu graph_allocated=%zu lease_budget=%zu upload=%.2f ms encode=%.2f ms\n",
-            __func__, weights, sizes.front(), actual, budget, (t_encode - t_upload)/1000.0, (ggml_time_us() - t_encode)/1000.0);
+    LOG_INF("%s: weights=%zu graph_estimate=%zu graph_allocated=%zu lease_budget=%zu upload=%.2f ms encode=%.2f ms lease_encode_end_us=%lld\n",
+            __func__, weights, sizes.front(), actual, budget, (t_uploaded - t_upload)/1000.0, (t_encoded - t_encode)/1000.0, (long long) t_encoded);
     return ok && actual <= graph_limit ? 0 : 1;
 }
 
