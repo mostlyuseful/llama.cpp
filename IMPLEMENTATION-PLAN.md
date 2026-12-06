@@ -2,6 +2,17 @@
 
 Target the invocation supplied with `EXPERIMENT.md`, adding only `--mmproj-moe-borrow` to the experimental arm. The experimental option now works on the scoped CUDA/Qwen target. The progress log distinguishes verified behavior from open acceptance criteria.
 
+## Follow-up tasks
+
+- [Server readiness after failed restore](tasks/active/mmproj.restore-readiness.task.md)
+- [Deployment-shaped soak](tasks/active/mmproj.deployment-soak.task.md)
+- [Operator documentation and rollback](tasks/active/mmproj.operator-docs.task.md)
+- [Local upstream review preparation](tasks/active/mmproj.upstream-prep.task.md)
+- [LLM warmup with a lazy projector](tasks/active/mmproj.llm-warmup.task.md)
+- [Explicit FA off with compatible KV types](tasks/active/mmproj.flash-attn-off.task.md)
+- [No-draft speculative decoding](tasks/active/mmproj.no-draft-spec.task.md)
+- [Review only: fitting, CPU expert share, additional backends and multi-GPU](tasks/active/mmproj.compatibility-review.task.md) — implementation requires a separate decision.
+
 ## Progress log
 
 - **Implemented: cache bank sizing and reclamation planning.** `src/llama-moe-cache.cpp`, `src/llama-moe-cache.h` and `src/llama-moe-cache-layout.h`: model-only sizing now asks the backend to measure the actual bank tensor layout before attaching dummy buffers. The new internal single-device planner starts from the allocated bank buffer, excludes host storage, accounts for fixed scales, guard slots and backend padding, and rounds a positive reclamation target to a realizable slot layout. It refuses to plan if the starting estimate does not match the live allocation or if the routing floor would be violated. A plan is not a reservation; no device banks are freed by this increment. No change to the server CLI yet.
