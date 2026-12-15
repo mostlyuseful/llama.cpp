@@ -1,5 +1,11 @@
 # Instructions for llama.cpp
 
+## Local fork: MoE runtime
+
+Compare the relevant llama.cpp path with Strata regularly, when forming hypotheses and at every task boundary. Check the actual implementation and available measurements. Record the Strata revision, material differences and what they imply for the next decision in the task notes. Distinguish the version measured from the current checkout; reuse applicable evidence rather than rerunning benchmarks by default.
+
+## Upstream guidance
+
 AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
