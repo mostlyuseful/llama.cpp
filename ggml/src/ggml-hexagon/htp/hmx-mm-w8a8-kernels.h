@@ -5079,4 +5079,3 @@ static inline bool resolve_w8a8_output_glu_fns(
     }
     return true;
 }
-

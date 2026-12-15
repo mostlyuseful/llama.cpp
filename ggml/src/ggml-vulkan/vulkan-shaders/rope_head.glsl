@@ -24,4 +24,3 @@ layout (push_constant) uniform parameter {
 #define EPILOGUE_OFFS(i) epilogue_offs[i]
 #define STORE_DEFAULT(idx, value) rope_data_d[pc.d_offset + (idx)] = ROPE_D_TYPE(value)
 #include "store_hook.glsl"
-

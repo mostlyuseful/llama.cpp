@@ -23,7 +23,6 @@ concurrency:
   cancel-in-progress: true
 
 
-jobs:
   # ubuntu-24-riscv64-cpu-cross:
   #   runs-on: ubuntu-24.04
 
@@ -161,6 +160,7 @@ jobs:
 
   #         cmake --build build --config Release -j $(nproc)
 
+jobs:
   debian-13-loongarch64-cpu-cross:
     runs-on: ${{ 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     container: debian@sha256:653dfb9f86c3782e8369d5f7d29bb8faba1f4bff9025db46e807fa4c22903671

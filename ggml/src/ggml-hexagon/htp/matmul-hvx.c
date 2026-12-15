@@ -2548,4 +2548,3 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
 
     return HTP_STATUS_OK;
 }
-

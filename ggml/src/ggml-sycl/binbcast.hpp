@@ -66,4 +66,3 @@ inline bool ggml_sycl_add_kernel_supports(enum ggml_type src0, enum ggml_type sr
 }
 
 #endif //GGML_SYCL_BINBCAST_HPP
-

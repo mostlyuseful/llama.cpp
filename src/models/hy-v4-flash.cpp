@@ -1130,4 +1130,3 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
-

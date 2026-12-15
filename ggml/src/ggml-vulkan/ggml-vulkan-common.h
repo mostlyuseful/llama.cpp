@@ -418,4 +418,3 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     ggml_vk_dispatch_pipeline_impl(ctx, subctx, pipeline, descriptor_buffer_infos, push_constant_data(push_constants),
                                    push_constant_size(push_constants), elements);
 }
-

@@ -899,4 +899,3 @@ void common_chat_tts_norm_add_builtins(context & ctx, std::shared_ptr<const comm
         return mk_val<value_string>(out);
     }));
 }
-

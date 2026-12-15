@@ -713,4 +713,3 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->t_logits = cur;
 }
-

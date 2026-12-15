@@ -63,4 +63,3 @@ jobs:
         run: |
           cd build
           ctest -L main --verbose --timeout 900
-

@@ -2414,5 +2414,3 @@ static void mtmd_image_convert_f32_to_u8(const mtmd_image_f32& src, mtmd_image_u
     dst.cpy_buf(dst_buf);
 }
 #endif
-
-

@@ -134,4 +134,3 @@ $ GGML_RPC_DEBUG=1 bin/ggml-rpc-server
 ```bash
 $ GGML_RPC_DEBUG=2 bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc 192.168.88.10:50052 -lv 5
 ```
-

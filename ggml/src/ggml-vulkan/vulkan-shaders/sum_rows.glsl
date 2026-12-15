@@ -16,4 +16,3 @@ layout (push_constant) uniform parameter
 
 uint get_aoffset() { return p.misalign_offsets >> 16; }
 uint get_doffset() { return p.misalign_offsets & 0xFFFF; }
-

@@ -228,4 +228,3 @@ void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rop
     rope_store(idst + 0, x0*cos_theta - x1*sin_theta, p);
     rope_store(idst + p.n_dims, x0*sin_theta + x1*cos_theta, p);
 }
-
